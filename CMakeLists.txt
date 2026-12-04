@@ -17,7 +17,12 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 
 # The cache code as a library, used by the demo and the tests.
-add_library(minicache_core STATIC src/CacheConfig.cpp src/Cache.cpp)
+add_library(minicache_core STATIC
+  src/CacheConfig.cpp
+  src/Cache.cpp
+  src/Policies.cpp
+  src/Trace.cpp
+  src/Simulator.cpp)
 target_include_directories(minicache_core PUBLIC include)
 
 # Program 1: the demo
