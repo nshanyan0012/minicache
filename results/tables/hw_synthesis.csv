@@ -1,0 +1,10 @@
+unit,ice40_lut4,ice40_ff,ice40_carry,xc7_lut,xc7_ff,xc7_carry4
+unit_lru,84,0,32,119,0,8
+unit_plru,50,0,5,77,0,27
+unit_fifo,9,0,2,3,0,2
+unit_random,4,16,0,16,16,0
+unit_srrip,112,0,4,146,0,18
+unit_brrip,153,5,7,186,5,20
+unit_drrip,193,15,23,208,15,23
+unit_shadow3_same_cycle,1415,74,144,2027,74,122
+unit_shadow3_pipelined,1372,78,144,1874,78,122

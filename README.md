@@ -22,6 +22,7 @@ policies with hardware cost awareness*.
 | `opt`    | Belady MIN — needs the future, upper bound only | not realizable                   |
 | `duel:a+b+...`   | online choice among N policies with leader sets (generalised set dueling) | sum of candidates + 10-bit counters |
 | `shadow:a+b+...` | online choice among N policies measured in shadow tags on 16 sampled sets | sum of candidates + shadow tags + counters |
+| `shadow:a+b@s8t8d` | cheaper/pipelined shadow selector: 8 sampled sets, 8-bit tags, pipelined learner (the recommended design is `shadow:lru+random+brrip@s8t8d`) | |
 
 - Reads Valgrind *lackey* traces and simple address lists.
 - Reports hits, misses, hit rate, MPKI and the metadata cost of each policy.
@@ -76,7 +77,10 @@ src/features.cpp              memory-behaviour features (stack distances, stride
 src/bench.cpp                 real-CPU benchmark (rows vs columns)
 tests/test_cache.cpp          unit tests
 workloads/                    the 33 benchmark programs and the trace collection script
-experiments/                  run_sweep.sh, analyze_rq1.py, ml_select.py, analyze_online.py
+experiments/                  run_sweep.sh, analyze_rq1.py, ml_select.py, analyze_online.py, analyze_cost_hw.py
+hw/rtl/                       Verilog of every policy, the learner and the shadow selector
+hw/tb/                        testbenches + C++ vector generator (Verilog checked against the C++ model)
+hw/run_hw.sh                  verification (Icarus), synthesis (Yosys: iCE40, Xilinx 7) and timing (nextpnr)
 results/                      CSV results, figures and summaries of the thesis experiments
 ```
 
@@ -101,6 +105,12 @@ python3 experiments/analyze_rq1.py && python3 experiments/ml_select.py && python
 ```
 
 The exact policy lists used are in `results/*_summary.md`.
+
+Hardware (needs `iverilog`, `yosys`, `nextpnr-ice40`):
+
+```sh
+hw/run_hw.sh results          # ~4 min; then python3 experiments/analyze_cost_hw.py
+```
 
 ## Notes and limitations
 

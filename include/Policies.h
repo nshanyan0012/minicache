@@ -144,6 +144,58 @@ private:
     std::uint64_t current_ = kNever;
 };
 
+// ---------------- MissSelector: the "learner" shared by both online selectors ----------------
+// N saturating 10-bit miss counters. miss(i) adds one miss to candidate i; when a
+// counter reaches 1023 all counters are halved (exponential forgetting).
+// update() picks the candidate with the fewest misses; ties keep the current one.
+// The Verilog module hw/rtl/miss_selector.v implements exactly this.
+class MissSelector {
+public:
+    static constexpr unsigned kCounterMax = 1023;
+
+    explicit MissSelector(std::size_t n) : misses_(n, 0) {}
+    void miss(std::size_t i) {
+        if (++misses_[i] >= kCounterMax) {
+            for (unsigned& m : misses_) m /= 2;
+        }
+    }
+    // Hardware-friendly version: all misses of one access are added in parallel,
+    // then one check halves all counters if any reached the maximum.
+    void missMask(unsigned mask) {
+        bool full = false;
+        for (std::size_t i = 0; i < misses_.size(); ++i) {
+            if (mask & (1u << i)) full |= (++misses_[i] >= kCounterMax);
+        }
+        if (full) {
+            for (unsigned& m : misses_) m /= 2;
+        }
+    }
+    void update() {
+        std::size_t best = selected_;
+        for (std::size_t i = 0; i < misses_.size(); ++i) {
+            if (misses_[i] < misses_[best]) best = i;
+        }
+        if (best != selected_) {
+            selected_ = best;
+            ++switches_;
+        }
+    }
+    void reset() {
+        std::fill(misses_.begin(), misses_.end(), 0u);
+        selected_ = 0;
+        switches_ = 0;
+    }
+    std::size_t selected() const { return selected_; }
+    std::size_t switches() const { return switches_; }
+    unsigned count(std::size_t i) const { return misses_[i]; }
+    std::size_t size() const { return misses_.size(); }
+
+private:
+    std::vector<unsigned> misses_;
+    std::size_t selected_ = 0;
+    std::size_t switches_ = 0;
+};
+
 // ---------------- Dueling: online choice among N policies ----------------
 // Generalised set dueling (DIP/DRRIP use it for 2 policies). A few "leader" sets
 // always use candidate i and count their misses in counter i. All other
@@ -167,20 +219,17 @@ public:
     std::size_t bitsPerSet() const override;
     std::size_t globalBits() const override;
 
-    std::size_t selected() const { return selected_; }       // current follower policy
-    std::size_t switches() const { return switches_; }       // how often it changed
+    std::size_t selected() const { return sel_.selected(); }  // current follower policy
+    std::size_t switches() const { return sel_.switches(); }  // how often it changed
     const ReplacementPolicy& candidate(std::size_t i) const { return *cands_[i]; }
 
 private:
-    static constexpr unsigned kCounterMax = 1023;  // 10-bit saturating counters
     // Leader of which candidate is this set? Returns cands_.size() for followers.
     std::size_t leaderOf(std::size_t set) const;
 
     std::vector<std::unique_ptr<ReplacementPolicy>> cands_;
-    std::vector<unsigned> misses_;
+    MissSelector sel_;
     std::size_t period_ = 0;  // 0 = no dueling possible
-    std::size_t selected_ = 0;
-    std::size_t switches_ = 0;
 };
 
 // ---------------- Shadow selector: online choice using shadow tags ----------------
@@ -192,12 +241,24 @@ private:
 // follow the candidate with the fewest shadow misses.
 //
 // Cost: real metadata of all candidates (sum) + per candidate, the shadow tags and
-// metadata of the sampled sets. Tag width assumes 32-bit addresses and 64-byte lines.
+// metadata of the sampled sets. Full tag width assumes 32-bit addresses and 64-byte lines.
+//
+// Cheaper variants (name suffix "@sNtM", e.g. "shadow:lru+random@s8t8"):
+//   sN  sample only N sets (default 16; all sets if the cache has fewer)
+//   tM  store M-bit partial tags (XOR-folded) instead of full tags (default: full).
+//       Different blocks may then look equal in the shadow - a small, cheap error.
+//   d   pipelined learner, as in hardware (hw/rtl/units.v, DELAY = 1): the shadow
+//       misses of an access are registered and added (in parallel) one access later;
+//       the choice is the minimum of the registered counters, and the victim uses
+//       the registered choice. The learner then lags ~2 accesses behind, but it is
+//       off the critical path.
 class ShadowSelectorPolicy : public ReplacementPolicy {
 public:
-    static constexpr std::size_t kSamples = 16;
+    static constexpr std::size_t kDefaultSamples = 16;
 
-    ShadowSelectorPolicy(std::size_t numSets, std::size_t ways, const std::vector<std::string>& candidates);
+    ShadowSelectorPolicy(std::size_t numSets, std::size_t ways, const std::vector<std::string>& candidates,
+                         std::size_t samples = kDefaultSamples, unsigned partialTagBits = 0,
+                         bool delayedChoice = false);
     void onAccess(const AccessInfo& info) override;
     void onHit(std::size_t set, std::size_t way) override;
     void onFill(std::size_t set, std::size_t way) override;
@@ -207,11 +268,10 @@ public:
     std::size_t bitsPerSet() const override;
     std::size_t globalBits() const override;
 
-    std::size_t selected() const { return selected_; }
-    std::size_t switches() const { return switches_; }
+    std::size_t selected() const { return sel_.selected(); }
+    std::size_t switches() const { return sel_.switches(); }
 
 private:
-    static constexpr unsigned kCounterMax = 1023;
     struct Shadow {
         std::unique_ptr<ReplacementPolicy> policy;  // runs on the sampled sets only
         std::vector<std::uint64_t> tags;
@@ -220,12 +280,17 @@ private:
 
     std::vector<std::unique_ptr<ReplacementPolicy>> cands_;  // real metadata, all sets
     std::vector<Shadow> shadows_;
-    std::vector<unsigned> misses_;
+    MissSelector sel_;
+    std::uint64_t shadowTag(std::uint64_t blockAddr) const;
+
+    std::size_t samples_;
+    unsigned partialTagBits_;  // 0 = full tags
+    bool delayed_;
+    std::size_t victimChoice_ = 0;  // choice used by chooseVictim when delayed_
+    unsigned pendingMisses_ = 0;    // shadow misses not learned yet (delayed_ only)
     std::size_t sampleEvery_ = 1;
     std::size_t numSampled_ = 0;
     unsigned setBits_ = 0;
-    std::size_t selected_ = 0;
-    std::size_t switches_ = 0;
 };
 
 // ---------------- Factory ----------------
@@ -235,7 +300,7 @@ const std::vector<std::string>& policyNames();
 
 // Creates a policy by name. Throws std::invalid_argument for unknown names.
 // "duel:a+b+c" creates a DuelingPolicy over the named base policies,
-// "shadow:a+b+c" a ShadowSelectorPolicy.
+// "shadow:a+b+c" a ShadowSelectorPolicy ("shadow:a+b+c@s8t8" for a cheaper variant).
 // "opt" cannot be created here because it needs the future access sequence.
 std::unique_ptr<ReplacementPolicy> makePolicy(const std::string& name,
                                               std::size_t numSets, std::size_t ways);

@@ -1,0 +1,21 @@
+lru: KIND=0 WAYS=4: 20004 operations, 0 mismatches
+lru: KIND=0 WAYS=8: 20008 operations, 0 mismatches
+lru: KIND=0 WAYS=16: 20016 operations, 0 mismatches
+plru: KIND=1 WAYS=4: 20004 operations, 0 mismatches
+plru: KIND=1 WAYS=8: 20008 operations, 0 mismatches
+plru: KIND=1 WAYS=16: 20016 operations, 0 mismatches
+fifo: KIND=2 WAYS=4: 20004 operations, 0 mismatches
+fifo: KIND=2 WAYS=8: 20008 operations, 0 mismatches
+fifo: KIND=2 WAYS=16: 20016 operations, 0 mismatches
+random: KIND=3 WAYS=4: 20004 operations, 0 mismatches
+random: KIND=3 WAYS=8: 20008 operations, 0 mismatches
+random: KIND=3 WAYS=16: 20016 operations, 0 mismatches
+srrip: KIND=4 WAYS=4: 20004 operations, 0 mismatches
+srrip: KIND=4 WAYS=8: 20008 operations, 0 mismatches
+srrip: KIND=4 WAYS=16: 20016 operations, 0 mismatches
+brrip: KIND=5 WAYS=4: 20004 operations, 0 mismatches
+brrip: KIND=5 WAYS=8: 20008 operations, 0 mismatches
+brrip: KIND=5 WAYS=16: 20016 operations, 0 mismatches
+selector N=3: 6000 accesses, 23 selection changes, 0 mismatches
+shadow unit DELAY=0: 24000 accesses, 47 selection changes, 0 victim and 0 selection mismatches
+shadow unit DELAY=1: 24000 accesses, 49 selection changes, 0 victim and 0 selection mismatches
