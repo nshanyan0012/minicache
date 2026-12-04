@@ -4,6 +4,8 @@
 #include "Simulator.h"
 #include "Trace.h"
 
+#include <zlib.h>
+
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -375,6 +377,21 @@ void testOptIsOptimal() {
     check(ok, "OPT has the fewest misses for every policy and associativity");
 }
 
+void testWindowsAddUp() {
+    const auto a = cyclicThrash();  // 16000 accesses
+    std::vector<WindowStats> w;
+    const SimResult total = simulateWindows(CacheConfig{16 * 1024, 64, 4}, "drrip", a, 3000, w);
+    std::uint64_t hits = 0, misses = 0;
+    for (const WindowStats& x : w) {
+        hits += x.hits;
+        misses += x.misses;
+    }
+    checkEqual(w.size(), 6, "windows: 16000 accesses / 3000 = 6 windows");
+    checkEqual(w.back().hits + w.back().misses, 1000, "windows: last window is shorter");
+    checkEqual(hits, total.hits, "windows: hits add up to the total");
+    checkEqual(misses, total.misses, "windows: misses add up to the total");
+}
+
 void testOptRejectsWrongStream() {
     Cache c(CacheConfig{256, 64, 4},
             std::make_unique<OptimalPolicy>(1, 4, std::vector<std::uint64_t>{1, 2}));
@@ -458,6 +475,20 @@ void testLoadLackeyTrace() {
     std::filesystem::remove(path);
 }
 
+void testLoadGzipTrace() {
+    const std::string text = " L 1000,4\n S 2000,8\nI  400000,4\n L 3000,4\n";
+    const auto path = (std::filesystem::temp_directory_path() / "minicache_test.trace.gz").string();
+    gzFile f = gzopen(path.c_str(), "wb");
+    gzwrite(f, text.data(), static_cast<unsigned>(text.size()));
+    gzclose(f);
+
+    const Trace t = loadTrace(path);
+    checkEqual(t.accesses.size(), 3, "gzip trace: data accesses");
+    checkEqual(t.instructions, 1, "gzip trace: instructions");
+    checkEqual(t.accesses[2].addr, 0x3000, "gzip trace: last address");
+    std::filesystem::remove(path);
+}
+
 void testBadTraceThrows() {
     for (const std::string bad : {"Z 1234\n", " L 12zz,4\n", " L 1234,\n"}) {
         const std::string path = writeTempTrace(bad);
@@ -501,10 +532,12 @@ int main() {
     testRandomIsReproducible();
     testOptIsOptimal();
     testOptRejectsWrongStream();
+    testWindowsAddUp();
     testBitsPerSet();
     testFactoryAndConfig();
 
     testLoadLackeyTrace();
+    testLoadGzipTrace();
     testBadTraceThrows();
 
     std::cout << '\n';

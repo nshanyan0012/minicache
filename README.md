@@ -27,6 +27,7 @@ policies with hardware cost awareness*.
 ## Build
 
 ```sh
+# needs: cmake, g++, zlib (Ubuntu: sudo apt install cmake g++ zlib1g-dev)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/tests        # unit tests (Debug builds also run with ASan/UBSan)
@@ -47,8 +48,17 @@ Simulate it with every policy (and OPT):
 ./build/minicache --trace prog.trace --policy plru --csv
 ```
 
+Collect the traces of all 33 thesis workloads (see `workloads/README.md`):
+
+```sh
+workloads/collect_traces.sh traces
+./build/minicache --trace traces/kernel-zipf_lookup.trace.gz --size 4K --ways 4
+```
+
+Gzip-compressed traces (`.gz`) are read directly.
+
 Options: `--size`, `--line`, `--ways` (K/M suffixes allowed), `--policy NAME|all`,
-`--inst` (include instruction fetches), `--csv`. Without arguments `minicache` runs a small demo.
+`--inst` (include instruction fetches), `--csv`, `--window N` (hits/misses per phase of N accesses). Without arguments `minicache` runs a small demo.
 
 ## Code map
 
@@ -61,6 +71,7 @@ include/Simulator.h           simulate(config, policy, trace) -> SimResult
 src/main.cpp                  command-line tool
 src/bench.cpp                 real-CPU benchmark (rows vs columns)
 tests/test_cache.cpp          unit tests
+workloads/                    the 33 benchmark programs and the trace collection script
 ```
 
 ### Adding a policy

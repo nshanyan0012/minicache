@@ -60,6 +60,7 @@ void printUsage() {
         "                   (default all = every policy + opt)\n"
         "  --inst           also simulate instruction fetches (unified cache)\n"
         "  --csv            print CSV instead of a table\n"
+        "  --window N       CSV with hits/misses per window of N line accesses (phases)\n"
         "\n"
         "With no arguments, runs the ping-pong demo.\n";
 }
@@ -84,6 +85,7 @@ int runTrace(int argc, char** argv) {
     std::string policy = "all";
     bool includeInstructions = false;
     bool csv = false;
+    std::size_t window = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -99,6 +101,7 @@ int runTrace(int argc, char** argv) {
         else if (arg == "--policy") policy = value();
         else if (arg == "--inst") includeInstructions = true;
         else if (arg == "--csv") csv = true;
+        else if (arg == "--window") window = parseSize(value());
         else throw std::invalid_argument("unknown option: " + arg);
     }
     if (tracePath.empty()) throw std::invalid_argument("--trace is required (see --help)");
@@ -113,6 +116,18 @@ int runTrace(int argc, char** argv) {
         policies.push_back("opt");
     } else {
         policies.push_back(policy);
+    }
+
+    if (window != 0) {
+        std::cout << "policy,window,hits,misses\n";
+        for (const std::string& name : policies) {
+            std::vector<WindowStats> windows;
+            const SimResult r = simulateWindows(cfg, name, lines, window, windows);
+            for (std::size_t w = 0; w < windows.size(); ++w) {
+                std::cout << r.policy << ',' << w << ',' << windows[w].hits << ',' << windows[w].misses << '\n';
+            }
+        }
+        return 0;
     }
 
     if (csv) {

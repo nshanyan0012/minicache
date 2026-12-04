@@ -17,7 +17,7 @@ struct Trace {
     std::uint64_t instructions = 0;  // number of 'I' lines seen (0 if unknown)
 };
 
-// Reads a trace file. Supported line formats (detected line by line):
+// Reads a trace file, plain text or gzip-compressed (.gz). Supported line formats (detected line by line):
 //
 //   Valgrind lackey (valgrind --tool=lackey --trace-mem=yes ./prog):
 //       I  0400d7d4,8        instruction fetch (counted; kept only if includeInstructions)

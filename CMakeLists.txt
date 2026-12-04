@@ -25,6 +25,10 @@ add_library(minicache_core STATIC
   src/Simulator.cpp)
 target_include_directories(minicache_core PUBLIC include)
 
+# zlib: read gzip-compressed traces (Ubuntu/Debian: sudo apt install zlib1g-dev)
+find_package(ZLIB REQUIRED)
+target_link_libraries(minicache_core PUBLIC ZLIB::ZLIB)
+
 # Program 1: the demo
 add_executable(minicache src/main.cpp)
 target_link_libraries(minicache PRIVATE minicache_core)
