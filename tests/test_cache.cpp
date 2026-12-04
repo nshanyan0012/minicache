@@ -436,6 +436,89 @@ void testFactoryAndConfig() {
     check(Cache(kL1).policy().name() == "lru", "default policy is LRU");
 }
 
+// ---------------- Dueling (online selection) tests ----------------
+
+std::vector<std::uint64_t> randomTrace(std::uint64_t seed, int n, std::uint64_t range) {
+    std::vector<std::uint64_t> a;
+    std::uint64_t x = seed;
+    for (int i = 0; i < n; ++i) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        a.push_back((x >> 33) % range);
+    }
+    return a;
+}
+
+void testDuelSingleCandidateIsThatPolicy() {
+    const CacheConfig cfg{8 * 1024, 64, 4};
+    const auto a = randomTrace(99, 30000, 64 * 1024);
+    for (const std::string p : {"lru", "brrip", "plru"}) {
+        checkEqual(simulate(cfg, "duel:" + p, a).misses, simulate(cfg, p, a).misses,
+                   ("duel with one candidate == " + p).c_str());
+    }
+}
+
+void testDuelTooFewSetsUsesFirst() {
+    const CacheConfig cfg{4 * 64, 64, 4};  // 1 set: no room for leader sets
+    const auto a = pages(kBeladyRefs);
+    checkEqual(simulate(cfg, "duel:lru+fifo", a).misses, simulate(cfg, "lru", a).misses,
+               "duel with 1 set falls back to the first candidate");
+}
+
+void testDuelLearnsBrripOnThrash() {
+    const CacheConfig cfg{16 * 1024, 64, 4};  // 64 sets
+    const auto a = cyclicThrash();
+    Cache c(cfg, makePolicy("duel:lru+brrip", cfg.numSets(), cfg.associativity));
+    for (std::uint64_t x : a) {
+        c.access(x);
+    }
+    const auto& d = static_cast<const DuelingPolicy&>(c.policy());
+    checkEqual(d.selected(), 1, "duel lru+brrip on thrash: followers use BRRIP");
+    check(c.hits() > a.size() / 2, "duel lru+brrip on thrash: keeps part of the working set");
+    check(c.hits() > simulate(cfg, "lru", a).hits, "duel lru+brrip beats LRU on thrash");
+}
+
+void testDuelCostAndName() {
+    const auto p = makePolicy("duel:lru+random+brrip", 64, 8);
+    check(p->name() == "duel:lru+random+brrip", "duel name");
+    checkEqual(p->bitsPerSet(), 24 + 0 + 16, "duel bits/set = sum of candidates");
+    checkEqual(p->globalBits(), 3 * 10 + 2 + 16 + 5, "duel global bits = counters + selector + candidates");
+    try {
+        makePolicy("duel:lru+opt", 64, 8);
+        check(false, "duel rejects opt");
+    } catch (const std::invalid_argument&) {
+        check(true, "duel rejects opt");
+    }
+}
+
+void testShadowSelector() {
+    const CacheConfig cfg{16 * 1024, 64, 4};  // 64 sets, 16 sampled (every 4th)
+    const auto a = randomTrace(5, 30000, 64 * 1024);
+    checkEqual(simulate(cfg, "shadow:plru", a).misses, simulate(cfg, "plru", a).misses,
+               "shadow with one candidate == that policy");
+
+    const auto t = cyclicThrash();
+    Cache c(cfg, makePolicy("shadow:lru+brrip", cfg.numSets(), cfg.associativity));
+    for (std::uint64_t x : t) {
+        c.access(x);
+    }
+    const auto& sp = static_cast<const ShadowSelectorPolicy&>(c.policy());
+    checkEqual(sp.selected(), 1, "shadow lru+brrip on thrash: selects BRRIP");
+    check(c.hits() > simulate(cfg, "duel:lru+brrip", t).hits,
+          "shadow beats leader-set dueling on thrash (no sets stuck with LRU)");
+
+    // Tiny cache (4 sets): shadow still works, dueling cannot
+    const CacheConfig tiny{1024, 64, 4};
+    std::vector<std::uint64_t> tt;
+    for (int r = 0; r < 200; ++r)
+        for (std::uint64_t b = 0; b < 20; ++b) tt.push_back(b * 64);
+    check(simulate(tiny, "shadow:lru+brrip", tt).hits > simulate(tiny, "lru", tt).hits,
+          "shadow lru+brrip beats LRU on thrash in a 4-set cache");
+
+    const auto p = makePolicy("shadow:lru+random", 64, 8);
+    // 16 sampled sets x 8 ways x (32-6-6 tag + 1 valid) per candidate, + shadow metadata
+    checkEqual(p->globalBits(), 2 * 10 + 1 + 16 + (16 * 8 * 21 + 16 * 24) + (16 * 8 * 21 + 16), "shadow cost");
+}
+
 // ---------------- Trace tests ----------------
 
 std::string writeTempTrace(const std::string& text) {
@@ -533,6 +616,11 @@ int main() {
     testOptIsOptimal();
     testOptRejectsWrongStream();
     testWindowsAddUp();
+    testDuelSingleCandidateIsThatPolicy();
+    testDuelTooFewSetsUsesFirst();
+    testDuelLearnsBrripOnThrash();
+    testDuelCostAndName();
+    testShadowSelector();
     testBitsPerSet();
     testFactoryAndConfig();
 

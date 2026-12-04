@@ -20,6 +20,8 @@ policies with hardware cost awareness*.
 | `brrip`  | Bimodal RRIP                             | 2 bits per line + 5-bit counter          |
 | `drrip`  | Dynamic RRIP (set dueling SRRIP/BRRIP)   | 2 bits per line + 10-bit PSEL + counter  |
 | `opt`    | Belady MIN — needs the future, upper bound only | not realizable                   |
+| `duel:a+b+...`   | online choice among N policies with leader sets (generalised set dueling) | sum of candidates + 10-bit counters |
+| `shadow:a+b+...` | online choice among N policies measured in shadow tags on 16 sampled sets | sum of candidates + shadow tags + counters |
 
 - Reads Valgrind *lackey* traces and simple address lists.
 - Reports hits, misses, hit rate, MPKI and the metadata cost of each policy.
@@ -69,9 +71,13 @@ include/Cache.h               the cache; owns its policy
 include/Trace.h               trace file reader
 include/Simulator.h           simulate(config, policy, trace) -> SimResult
 src/main.cpp                  command-line tool
+src/sweep.cpp                 one trace x many configurations x policies -> CSV
+src/features.cpp              memory-behaviour features (stack distances, strides, ...) -> CSV
 src/bench.cpp                 real-CPU benchmark (rows vs columns)
 tests/test_cache.cpp          unit tests
 workloads/                    the 33 benchmark programs and the trace collection script
+experiments/                  run_sweep.sh, analyze_rq1.py, ml_select.py, analyze_online.py
+results/                      CSV results, figures and summaries of the thesis experiments
 ```
 
 ### Adding a policy
@@ -80,6 +86,21 @@ workloads/                    the 33 benchmark programs and the trace collection
    plus `name()` and `bitsPerSet()`.
 2. Register its name in `policyNames()` and `makePolicy()` in `Policies.cpp`.
 3. Add tests.
+
+## Reproducing the thesis experiments
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
+workloads/collect_traces.sh traces                                   # ~7 min
+experiments/run_sweep.sh traces results/sweep.csv                    # all policies + OPT
+WINDOW=100000 experiments/run_sweep.sh traces results/sweep_windows.csv
+POLICIES="duel:lru+random+brrip,..." experiments/run_sweep.sh traces results/sweep_duel.csv
+POLICIES="shadow:lru+random+brrip,..." experiments/run_sweep.sh traces results/sweep_shadow.csv
+for t in traces/*.trace.gz; do build/features --trace $t --window 100000; done   # see results/features_*.csv
+python3 experiments/analyze_rq1.py && python3 experiments/ml_select.py && python3 experiments/analyze_online.py
+```
+
+The exact policy lists used are in `results/*_summary.md`.
 
 ## Notes and limitations
 

@@ -1,0 +1,43 @@
+|--- set_cv <= 0.133
+|   |--- fa_hit <= 0.893
+|   |   |--- fa_hit_2x <= 0.967
+|   |   |   |--- fa_hit_4x <= 0.990
+|   |   |   |   |--- policy: PLRU
+|   |   |   |--- fa_hit_4x >  0.990
+|   |   |   |   |--- policy: PLRU
+|   |   |--- fa_hit_2x >  0.967
+|   |   |   |--- policy: Random
+|   |--- fa_hit >  0.893
+|   |   |--- fa_hit <= 0.953
+|   |   |   |--- top10 <= 0.177
+|   |   |   |   |--- policy: LRU
+|   |   |   |--- top10 >  0.177
+|   |   |   |   |--- policy: LRU
+|   |   |--- fa_hit >  0.953
+|   |   |   |--- top10 <= 0.568
+|   |   |   |   |--- policy: SRRIP
+|   |   |   |--- top10 >  0.568
+|   |   |   |   |--- policy: LRU
+|--- set_cv >  0.133
+|   |--- log2_size <= 12.500
+|   |   |--- near_reuse <= 0.000
+|   |   |   |--- fa_hit_half <= 0.997
+|   |   |   |   |--- policy: BRRIP
+|   |   |   |--- fa_hit_half >  0.997
+|   |   |   |   |--- policy: LRU
+|   |   |--- near_reuse >  0.000
+|   |   |   |--- fa_hit_half <= 0.984
+|   |   |   |   |--- policy: PLRU
+|   |   |   |--- fa_hit_half >  0.984
+|   |   |   |   |--- policy: SRRIP
+|   |--- log2_size >  12.500
+|   |   |--- near_reuse <= 0.000
+|   |   |   |--- fa_hit_half <= 0.995
+|   |   |   |   |--- policy: PLRU
+|   |   |   |--- fa_hit_half >  0.995
+|   |   |   |   |--- policy: LRU
+|   |   |--- near_reuse >  0.000
+|   |   |   |--- fa_hit_2x <= 0.999
+|   |   |   |   |--- policy: DRRIP
+|   |   |   |--- fa_hit_2x >  0.999
+|   |   |   |   |--- policy: Random

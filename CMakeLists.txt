@@ -39,6 +39,14 @@ target_link_libraries(tests PRIVATE minicache_core)
 
 
 
+# Program 4: run one trace through many configurations (experiments)
+add_executable(sweep src/sweep.cpp)
+target_link_libraries(sweep PRIVATE minicache_core)
+
+# Program 5: memory-behaviour features of a trace (input of the ML model)
+add_executable(features src/features.cpp)
+target_link_libraries(features PRIVATE minicache_core)
+
 # Program 3: the real benchmark (does not use the cache classes)
 add_executable(bench src/bench.cpp)
 target_compile_options(bench PRIVATE -fno-loop-interchange)

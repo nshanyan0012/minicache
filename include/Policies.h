@@ -144,12 +144,98 @@ private:
     std::uint64_t current_ = kNever;
 };
 
+// ---------------- Dueling: online choice among N policies ----------------
+// Generalised set dueling (DIP/DRRIP use it for 2 policies). A few "leader" sets
+// always use candidate i and count their misses in counter i. All other
+// ("follower") sets use the candidate whose counter is currently the smallest.
+// Counters are 10-bit; when one saturates all are halved, so old behaviour is
+// forgotten exponentially - an online learner that adapts to program phases.
+//
+// Every candidate keeps its metadata for every set (a follower may switch to any
+// of them at any time), so the cost is the SUM of the candidates' bits.
+// Leaders: in each group of P = min(32, sets) consecutive sets, set i (< N) leads
+// for candidate i. Needs at least N + 1 sets; otherwise candidate 0 is used always.
+class DuelingPolicy : public ReplacementPolicy {
+public:
+    DuelingPolicy(std::size_t numSets, std::size_t ways, const std::vector<std::string>& candidates);
+    void onAccess(const AccessInfo& info) override;
+    void onHit(std::size_t set, std::size_t way) override;
+    void onFill(std::size_t set, std::size_t way) override;
+    std::size_t chooseVictim(std::size_t set) override;
+    void reset() override;
+    std::string name() const override;
+    std::size_t bitsPerSet() const override;
+    std::size_t globalBits() const override;
+
+    std::size_t selected() const { return selected_; }       // current follower policy
+    std::size_t switches() const { return switches_; }       // how often it changed
+    const ReplacementPolicy& candidate(std::size_t i) const { return *cands_[i]; }
+
+private:
+    static constexpr unsigned kCounterMax = 1023;  // 10-bit saturating counters
+    // Leader of which candidate is this set? Returns cands_.size() for followers.
+    std::size_t leaderOf(std::size_t set) const;
+
+    std::vector<std::unique_ptr<ReplacementPolicy>> cands_;
+    std::vector<unsigned> misses_;
+    std::size_t period_ = 0;  // 0 = no dueling possible
+    std::size_t selected_ = 0;
+    std::size_t switches_ = 0;
+};
+
+// ---------------- Shadow selector: online choice using shadow tags ----------------
+// Like DuelingPolicy, but candidates are measured in small SHADOW tag arrays
+// (an auxiliary tag directory, the hardware analogue of LeCaR's ghost lists):
+// on `kSamples` sampled sets, every candidate runs on its own copy of the tags,
+// and its misses there are counted (10-bit counters, halved on saturation).
+// The real cache never has to run a bad policy just to measure it: ALL real sets
+// follow the candidate with the fewest shadow misses.
+//
+// Cost: real metadata of all candidates (sum) + per candidate, the shadow tags and
+// metadata of the sampled sets. Tag width assumes 32-bit addresses and 64-byte lines.
+class ShadowSelectorPolicy : public ReplacementPolicy {
+public:
+    static constexpr std::size_t kSamples = 16;
+
+    ShadowSelectorPolicy(std::size_t numSets, std::size_t ways, const std::vector<std::string>& candidates);
+    void onAccess(const AccessInfo& info) override;
+    void onHit(std::size_t set, std::size_t way) override;
+    void onFill(std::size_t set, std::size_t way) override;
+    std::size_t chooseVictim(std::size_t set) override;
+    void reset() override;
+    std::string name() const override;
+    std::size_t bitsPerSet() const override;
+    std::size_t globalBits() const override;
+
+    std::size_t selected() const { return selected_; }
+    std::size_t switches() const { return switches_; }
+
+private:
+    static constexpr unsigned kCounterMax = 1023;
+    struct Shadow {
+        std::unique_ptr<ReplacementPolicy> policy;  // runs on the sampled sets only
+        std::vector<std::uint64_t> tags;
+        std::vector<std::uint8_t> valid;
+    };
+
+    std::vector<std::unique_ptr<ReplacementPolicy>> cands_;  // real metadata, all sets
+    std::vector<Shadow> shadows_;
+    std::vector<unsigned> misses_;
+    std::size_t sampleEvery_ = 1;
+    std::size_t numSampled_ = 0;
+    unsigned setBits_ = 0;
+    std::size_t selected_ = 0;
+    std::size_t switches_ = 0;
+};
+
 // ---------------- Factory ----------------
 
 // Names of all hardware-realizable policies: lru, fifo, random, plru, srrip, brrip, drrip.
 const std::vector<std::string>& policyNames();
 
 // Creates a policy by name. Throws std::invalid_argument for unknown names.
+// "duel:a+b+c" creates a DuelingPolicy over the named base policies,
+// "shadow:a+b+c" a ShadowSelectorPolicy.
 // "opt" cannot be created here because it needs the future access sequence.
 std::unique_ptr<ReplacementPolicy> makePolicy(const std::string& name,
                                               std::size_t numSets, std::size_t ways);
