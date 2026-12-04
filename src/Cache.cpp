@@ -1,8 +1,14 @@
 #include "Cache.h"
 
-#include <stdexcept>
+#include "Policies.h"
 
-Cache::Cache(const CacheConfig& cfg) : config_(cfg) {
+#include <stdexcept>
+#include <utility>
+
+Cache::Cache(const CacheConfig& cfg) : Cache(cfg, nullptr) {}
+
+Cache::Cache(const CacheConfig& cfg, std::unique_ptr<ReplacementPolicy> policy)
+    : config_(cfg), policy_(std::move(policy)) {
     if (!config_.isValid()) {
         throw std::invalid_argument("Invalid cache configuration");
     }
@@ -12,25 +18,35 @@ Cache::Cache(const CacheConfig& cfg) : config_(cfg) {
     indexBits_ = config_.indexBits();
     indexMask_ = config_.numSets() - 1;
 
+    // Create / check the policy BEFORE new[]: if this throws, nothing leaks.
+    if (!policy_) {
+        policy_ = makePolicy(config_.policy, config_.numSets(), config_.associativity);
+    }
+    if (policy_->numSets() != config_.numSets() || policy_->ways() != config_.associativity) {
+        throw std::invalid_argument("Replacement policy was built for a different cache shape");
+    }
+    config_.policy = policy_->name();
+
     lines_ = new CacheLine[numLines_]{};
 }
 
 Cache::~Cache() {
-    delete[] lines_;  // only lines_, never next_ (we don't own it)
+    delete[] lines_;  // only lines_, never next_ (we don't own it); policy_ frees itself
 }
 
 bool Cache::access(std::uint64_t addr) {
-    ++time_;
-
     const auto index = static_cast<std::size_t>((addr >> offsetBits_) & indexMask_);
     const std::uint64_t tag = addr >> (offsetBits_ + indexBits_);
     const std::size_t setStart = index * config_.associativity;
+
+    policy_->onAccess(AccessInfo{addr >> offsetBits_, seq_});
+    ++seq_;
 
     // 1) Search for a hit.
     for (std::size_t way = 0; way < config_.associativity; ++way) {
         CacheLine& line = lines_[setStart + way];
         if (line.valid && line.tag == tag) {
-            line.lastUsed = time_;
+            policy_->onHit(index, way);
             ++hits_;
             return true;  // a hit never reaches the next level
         }
@@ -44,28 +60,22 @@ bool Cache::access(std::uint64_t addr) {
         next_->access(addr);
     }
 
-    // 3) Use an empty line if there is one.
+    // 3) Use an empty line if there is one; otherwise ask the policy for a victim.
+    std::size_t target = config_.associativity;
     for (std::size_t way = 0; way < config_.associativity; ++way) {
-        CacheLine& line = lines_[setStart + way];
-        if (!line.valid) {
-            line.valid = true;
-            line.tag = tag;
-            line.lastUsed = time_;
-            return false;
+        if (!lines_[setStart + way].valid) {
+            target = way;
+            break;
         }
     }
-
-    // 4) Set is full: replace the Least Recently Used line.
-    std::size_t oldestWay = 0;
-    for (std::size_t way = 1; way < config_.associativity; ++way) {
-        if (lines_[setStart + way].lastUsed < lines_[setStart + oldestWay].lastUsed) {
-            oldestWay = way;
-        }
+    if (target == config_.associativity) {
+        target = policy_->chooseVictim(index);
     }
 
-    CacheLine& victim = lines_[setStart + oldestWay];
-    victim.tag = tag;
-    victim.lastUsed = time_;
+    CacheLine& line = lines_[setStart + target];
+    line.valid = true;
+    line.tag = tag;
+    policy_->onFill(index, target);
 
     return false;
 }
@@ -74,7 +84,8 @@ void Cache::reset() {
     for (std::size_t i = 0; i < numLines_; ++i) {
         lines_[i] = CacheLine{};
     }
-    time_ = 0;
+    policy_->reset();
+    seq_ = 0;
     hits_ = 0;
     misses_ = 0;
 }

@@ -1,9 +1,17 @@
 #include "Cache.h"
 #include "CacheConfig.h"
+#include "Policies.h"
+#include "Simulator.h"
+#include "Trace.h"
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -196,6 +204,273 @@ void testL2SeesOnlyL1Misses() {
                "L2 accesses == L1 misses");
 }
 
+// ---------------- Replacement policy tests ----------------
+
+// Fully associative cache with `frames` lines: page p lives at address p * 64.
+std::vector<std::uint64_t> pages(const std::vector<std::uint64_t>& refs) {
+    std::vector<std::uint64_t> out;
+    for (std::uint64_t p : refs) {
+        out.push_back(p * 64);
+    }
+    return out;
+}
+
+std::uint64_t missesFor(const std::string& policy, std::size_t frames,
+                        const std::vector<std::uint64_t>& addrs) {
+    return simulate(CacheConfig{frames * 64, 64, frames}, policy, addrs).misses;
+}
+
+// The classic textbook reference string (Silberschatz, "Operating System Concepts").
+const std::vector<std::uint64_t> kBeladyRefs = {1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5};
+
+void testTextbookThreeFrames() {
+    const auto a = pages(kBeladyRefs);
+    checkEqual(missesFor("fifo", 3, a), 9, "textbook string, 3 frames: FIFO misses");
+    checkEqual(missesFor("lru", 3, a), 10, "textbook string, 3 frames: LRU misses");
+    checkEqual(missesFor("opt", 3, a), 7, "textbook string, 3 frames: OPT misses");
+}
+
+void testBeladyAnomaly() {
+    const auto a = pages(kBeladyRefs);
+    // More memory, MORE misses for FIFO: Belady's anomaly.
+    checkEqual(missesFor("fifo", 4, a), 10, "Belady anomaly: FIFO 4 frames = 10 misses (> 9)");
+    checkEqual(missesFor("lru", 4, a), 8, "textbook string, 4 frames: LRU misses");
+    checkEqual(missesFor("opt", 4, a), 6, "textbook string, 4 frames: OPT misses");
+}
+
+// After filling ways 0..3 and touching way 2, then way 0:
+// true LRU evicts way 1, but Tree-PLRU evicts way 3.
+void testPlruDiffersFromLru() {
+    TreePlruPolicy plru(1, 4);
+    LruPolicy lru(1, 4);
+    for (std::size_t w = 0; w < 4; ++w) {
+        plru.onFill(0, w);
+        lru.onFill(0, w);
+    }
+    plru.onHit(0, 2);
+    plru.onHit(0, 0);
+    lru.onHit(0, 2);
+    lru.onHit(0, 0);
+    checkEqual(lru.chooseVictim(0), 1, "LRU victim after fills 0-3, hits 2,0");
+    checkEqual(plru.chooseVictim(0), 3, "PLRU victim after fills 0-3, hits 2,0");
+}
+
+void testPlruNeverEvictsJustUsed() {
+    TreePlruPolicy plru(1, 8);
+    bool ok = true;
+    for (std::size_t w = 0; w < 8; ++w) {
+        plru.onFill(0, w);
+    }
+    for (std::size_t i = 0; i < 100; ++i) {
+        const std::size_t w = (i * 5) % 8;
+        plru.onHit(0, w);
+        ok = ok && plru.chooseVictim(0) != w;
+    }
+    check(ok, "PLRU never evicts the most recently used way");
+}
+
+void testFifoIgnoresHits() {
+    FifoPolicy fifo(1, 4);
+    for (std::size_t w = 0; w < 4; ++w) {
+        fifo.onFill(0, w);
+    }
+    fifo.onHit(0, 0);
+    checkEqual(fifo.chooseVictim(0), 0, "FIFO evicts the oldest even if it was just hit");
+    fifo.onFill(0, 0);
+    checkEqual(fifo.chooseVictim(0), 1, "FIFO then moves to the next way");
+}
+
+void testSrripVictim() {
+    RripPolicy srrip(1, 4, RripPolicy::Mode::Static);
+    for (std::size_t w = 0; w < 4; ++w) {
+        srrip.onFill(0, w);  // RRPV = 2
+    }
+    srrip.onHit(0, 0);       // RRPV = 0
+    // Nobody has RRPV 3 -> age everyone: 1,3,3,3 -> first with 3 is way 1.
+    checkEqual(srrip.chooseVictim(0), 1, "SRRIP victim after aging");
+}
+
+void testBrripInsertsDistant() {
+    RripPolicy brrip(1, 4, RripPolicy::Mode::Bimodal);
+    for (std::size_t w = 0; w < 4; ++w) {
+        brrip.onFill(0, w);  // first fill RRPV 2, the rest RRPV 3
+    }
+    checkEqual(brrip.chooseVictim(0), 1, "BRRIP: the first distant-inserted line is the victim");
+}
+
+// Cyclic access to 5 blocks per set in a 4-way cache: LRU never hits.
+std::vector<std::uint64_t> cyclicThrash() {
+    std::vector<std::uint64_t> a;
+    const std::uint64_t numSets = 64;
+    for (int round = 0; round < 50; ++round) {
+        for (std::uint64_t b = 0; b < 5 * numSets; ++b) {
+            a.push_back(b * 64);
+        }
+    }
+    return a;
+}
+
+void testDrripChoosesBimodalOnThrash() {
+    const CacheConfig cfg{16 * 1024, 64, 4};  // 64 sets
+    const auto a = cyclicThrash();
+    const SimResult lru = simulate(cfg, "lru", a);
+    const SimResult brrip = simulate(cfg, "brrip", a);
+    const SimResult drrip = simulate(cfg, "drrip", a);
+    const SimResult opt = simulate(cfg, "opt", a);
+    checkEqual(lru.hits, 0, "thrashing: LRU gets no hits");
+    check(brrip.hits > a.size() / 2, "thrashing: BRRIP keeps part of the working set");
+    check(drrip.hits > a.size() / 2, "thrashing: DRRIP learns to behave like BRRIP");
+    check(opt.hits >= brrip.hits && opt.hits >= drrip.hits, "thrashing: OPT is the best");
+
+    Cache c(cfg, std::make_unique<RripPolicy>(cfg.numSets(), cfg.associativity, RripPolicy::Mode::Dynamic));
+    for (std::uint64_t x : a) {
+        c.access(x);
+    }
+    const auto& d = static_cast<const RripPolicy&>(c.policy());
+    check(d.followersUseBimodal(), "thrashing: DRRIP PSEL selects BRRIP for followers");
+}
+
+void testRandomIsReproducible() {
+    const CacheConfig cfg{8 * 1024, 64, 4};
+    std::vector<std::uint64_t> a;
+    std::uint64_t x = 12345;
+    for (int i = 0; i < 20000; ++i) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        a.push_back((x >> 33) % (64 * 1024));
+    }
+    const SimResult r1 = simulate(cfg, "random", a);
+    const SimResult r2 = simulate(cfg, "random", a);
+    checkEqual(r1.misses, r2.misses, "Random: same trace -> same result (LFSR)");
+
+    RandomPolicy p(1, 8);
+    bool inRange = true;
+    for (int i = 0; i < 1000; ++i) {
+        inRange = inRange && p.chooseVictim(0) < 8;
+    }
+    check(inRange, "Random: victim is always a valid way");
+}
+
+// Property: Belady OPT is never worse than any other policy.
+void testOptIsOptimal() {
+    bool ok = true;
+    std::uint64_t x = 777;
+    for (std::size_t ways : {1, 2, 4, 8}) {
+        const CacheConfig cfg{ways * 16 * 64, 64, ways};  // 16 sets
+        std::vector<std::uint64_t> a;
+        for (int i = 0; i < 20000; ++i) {
+            x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+            // mix of a hot region and a wide region
+            const std::uint64_t r = (x >> 33);
+            a.push_back((r % 4 == 0) ? (r % (ways * 1024 * 4)) : (r % (ways * 1024)));
+        }
+        const std::uint64_t opt = simulate(cfg, "opt", a).misses;
+        for (const std::string& name : policyNames()) {
+            if (name == "plru" && (ways & (ways - 1)) != 0) continue;
+            if (simulate(cfg, name, a).misses < opt) {
+                ok = false;
+                std::cout << "      OPT beaten by " << name << " at " << ways << " ways\n";
+            }
+        }
+    }
+    check(ok, "OPT has the fewest misses for every policy and associativity");
+}
+
+void testOptRejectsWrongStream() {
+    Cache c(CacheConfig{256, 64, 4},
+            std::make_unique<OptimalPolicy>(1, 4, std::vector<std::uint64_t>{1, 2}));
+    c.access(64);  // block 1: matches
+    try {
+        c.access(64 * 7);  // block 7, but OPT expected block 2
+        check(false, "OPT throws if the access stream differs");
+    } catch (const std::logic_error&) {
+        check(true, "OPT throws if the access stream differs");
+    }
+}
+
+void testBitsPerSet() {
+    checkEqual(LruPolicy(1, 8).bitsPerSet(), 24, "bits/set: LRU 8-way = 8 x 3");
+    checkEqual(FifoPolicy(1, 8).bitsPerSet(), 3, "bits/set: FIFO 8-way = 3");
+    checkEqual(TreePlruPolicy(1, 8).bitsPerSet(), 7, "bits/set: PLRU 8-way = 7");
+    checkEqual(RripPolicy(1, 8, RripPolicy::Mode::Static).bitsPerSet(), 16, "bits/set: SRRIP 8-way = 16");
+    checkEqual(RandomPolicy(1, 8).bitsPerSet(), 0, "bits/set: Random = 0");
+    checkEqual(RandomPolicy(64, 8).totalBits(), 16, "total bits: Random = one 16-bit LFSR");
+    checkEqual(RripPolicy(64, 8, RripPolicy::Mode::Dynamic).totalBits(), 64 * 16 + 15,
+               "total bits: DRRIP = sets x 16 + PSEL + counter");
+    checkEqual(LruPolicy(1, 1).bitsPerSet(), 0, "bits/set: LRU direct-mapped = 0");
+}
+
+void testFactoryAndConfig() {
+    try {
+        makePolicy("plru", 1, 3);
+        check(false, "PLRU with 3 ways throws");
+    } catch (const std::invalid_argument&) {
+        check(true, "PLRU with 3 ways throws");
+    }
+    try {
+        makePolicy("magic", 1, 4);
+        check(false, "unknown policy name throws");
+    } catch (const std::invalid_argument&) {
+        check(true, "unknown policy name throws");
+    }
+    CacheConfig cfg{32 * 1024, 64, 8};
+    cfg.policy = "fifo";
+    const Cache c(cfg);
+    check(c.policy().name() == "fifo", "CacheConfig.policy selects the policy");
+    check(Cache(kL1).policy().name() == "lru", "default policy is LRU");
+}
+
+// ---------------- Trace tests ----------------
+
+std::string writeTempTrace(const std::string& text) {
+    const auto path = std::filesystem::temp_directory_path() / "minicache_test.trace";
+    std::ofstream(path) << text;
+    return path.string();
+}
+
+void testLoadLackeyTrace() {
+    const std::string path = writeTempTrace(
+        "==123== Lackey, an example Valgrind tool\n"
+        "I  0400d7d4,8\n"
+        " L 04222cac,4\n"
+        " S 04222cb0,8\n"
+        " M 0421e9b0,4\n"
+        "I  0400d7dc,3\n"
+        " L 0000003e,4\n"   // bytes 0x3e..0x41 cross the 64-byte line boundary
+        "# a comment\n"
+        "\n"
+        "0x1000\n"
+        "W 2000\n");
+
+    const Trace t = loadTrace(path);
+    checkEqual(t.instructions, 2, "trace: instruction count");
+    checkEqual(t.accesses.size(), 6, "trace: data accesses (I skipped)");
+    checkEqual(t.accesses[0].addr, 0x04222cac, "trace: first load address");
+    check(t.accesses[2].kind == 'M', "trace: modify kept as one access");
+    checkEqual(t.accesses[5].addr, 0x2000, "trace: simple format with W");
+
+    const std::vector<std::uint64_t> lines = lineAddresses(t, 64);
+    checkEqual(lines.size(), 7, "trace: line-crossing access touches 2 lines");
+    checkEqual(lines[0], 0x04222c80, "trace: line-aligned address");
+    checkEqual(lines[3], 0x0, "trace: crossing access, first line");
+    checkEqual(lines[4], 0x40, "trace: crossing access, second line");
+
+    checkEqual(loadTrace(path, true).accesses.size(), 8, "trace: with instruction fetches");
+    std::filesystem::remove(path);
+}
+
+void testBadTraceThrows() {
+    for (const std::string bad : {"Z 1234\n", " L 12zz,4\n", " L 1234,\n"}) {
+        const std::string path = writeTempTrace(bad);
+        try {
+            loadTrace(path);
+            check(false, "bad trace line throws");
+        } catch (const std::runtime_error&) {
+            check(true, "bad trace line throws");
+        }
+        std::filesystem::remove(path);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +487,25 @@ int main() {
     testInvalidThrows();
     testDirectMappedConflict();
     testTwoWayNoConflict();
+    testL2CatchesL1Misses();
+    testL2SeesOnlyL1Misses();
+
+    testTextbookThreeFrames();
+    testBeladyAnomaly();
+    testPlruDiffersFromLru();
+    testPlruNeverEvictsJustUsed();
+    testFifoIgnoresHits();
+    testSrripVictim();
+    testBrripInsertsDistant();
+    testDrripChoosesBimodalOnThrash();
+    testRandomIsReproducible();
+    testOptIsOptimal();
+    testOptRejectsWrongStream();
+    testBitsPerSet();
+    testFactoryAndConfig();
+
+    testLoadLackeyTrace();
+    testBadTraceThrows();
 
     std::cout << '\n';
     if (failures == 0) {

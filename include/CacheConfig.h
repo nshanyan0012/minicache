@@ -2,11 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct CacheConfig {
     std::size_t cacheSize;
     std::size_t lineSize;
     std::size_t associativity;
+    std::string policy = "lru";  // see policyNames() in Policies.h
 
     bool isValid() const;
     std::size_t numLines() const;

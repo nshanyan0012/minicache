@@ -1,0 +1,312 @@
+#include "Policies.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace {
+
+// Number of bits needed to store a value 0 .. n-1.
+std::size_t bitsFor(std::size_t n) {
+    std::size_t bits = 0;
+    while ((std::size_t{1} << bits) < n) {
+        ++bits;
+    }
+    return bits;
+}
+
+bool isPowerOfTwo(std::size_t x) {
+    return x != 0 && (x & (x - 1)) == 0;
+}
+
+}  // namespace
+
+// ============================== LRU ==============================
+
+LruPolicy::LruPolicy(std::size_t numSets, std::size_t ways)
+    : ReplacementPolicy(numSets, ways), lastUsed_(numSets * ways, 0) {}
+
+void LruPolicy::onHit(std::size_t set, std::size_t way) {
+    lastUsed_[set * ways_ + way] = ++clock_;
+}
+
+void LruPolicy::onFill(std::size_t set, std::size_t way) {
+    lastUsed_[set * ways_ + way] = ++clock_;
+}
+
+std::size_t LruPolicy::chooseVictim(std::size_t set) {
+    const std::size_t start = set * ways_;
+    std::size_t oldest = 0;
+    for (std::size_t way = 1; way < ways_; ++way) {
+        if (lastUsed_[start + way] < lastUsed_[start + oldest]) {
+            oldest = way;
+        }
+    }
+    return oldest;
+}
+
+void LruPolicy::reset() {
+    std::fill(lastUsed_.begin(), lastUsed_.end(), 0);
+    clock_ = 0;
+}
+
+std::size_t LruPolicy::bitsPerSet() const {
+    return ways_ * bitsFor(ways_);
+}
+
+// ============================== FIFO ==============================
+
+FifoPolicy::FifoPolicy(std::size_t numSets, std::size_t ways)
+    : ReplacementPolicy(numSets, ways), next_(numSets, 0) {}
+
+// Empty lines are filled in order 0, 1, 2, ..., so a round-robin pointer
+// that always points after the newest line is exactly FIFO.
+void FifoPolicy::onFill(std::size_t set, std::size_t way) {
+    next_[set] = (way + 1) % ways_;
+}
+
+std::size_t FifoPolicy::chooseVictim(std::size_t set) {
+    return next_[set];
+}
+
+void FifoPolicy::reset() {
+    std::fill(next_.begin(), next_.end(), 0);
+}
+
+std::size_t FifoPolicy::bitsPerSet() const {
+    return bitsFor(ways_);
+}
+
+// ============================== Random ==============================
+
+RandomPolicy::RandomPolicy(std::size_t numSets, std::size_t ways, std::uint16_t seed)
+    : ReplacementPolicy(numSets, ways), seed_(seed == 0 ? 1 : seed), lfsr_(seed_) {}
+
+std::size_t RandomPolicy::chooseVictim(std::size_t /*set*/) {
+    // 16-bit Galois LFSR, polynomial x^16 + x^14 + x^13 + x^11 + 1 (period 65535).
+    const bool lsb = lfsr_ & 1u;
+    lfsr_ = static_cast<std::uint16_t>(lfsr_ >> 1);
+    if (lsb) {
+        lfsr_ ^= 0xB400u;
+    }
+    return lfsr_ % ways_;
+}
+
+void RandomPolicy::reset() {
+    lfsr_ = seed_;
+}
+
+// ============================== Tree-PLRU ==============================
+
+TreePlruPolicy::TreePlruPolicy(std::size_t numSets, std::size_t ways)
+    : ReplacementPolicy(numSets, ways), levels_(static_cast<unsigned>(bitsFor(ways))),
+      bits_(numSets * ways, 0) {
+    if (!isPowerOfTwo(ways)) {
+        throw std::invalid_argument("Tree-PLRU needs a power-of-two number of ways");
+    }
+}
+
+// Walk from the root to `way` and make every node point AWAY from it.
+void TreePlruPolicy::touch(std::size_t set, std::size_t way) {
+    std::uint8_t* tree = &bits_[set * ways_];
+    std::size_t node = 1;
+    for (unsigned level = 0; level < levels_; ++level) {
+        const std::size_t dir = (way >> (levels_ - 1 - level)) & 1u;  // 0 = left, 1 = right
+        tree[node] = static_cast<std::uint8_t>(dir ^ 1u);
+        node = 2 * node + dir;
+    }
+}
+
+// Follow the bits from the root: they lead to the pseudo-least-recently-used way.
+std::size_t TreePlruPolicy::chooseVictim(std::size_t set) {
+    const std::uint8_t* tree = &bits_[set * ways_];
+    std::size_t node = 1;
+    while (node < ways_) {
+        node = 2 * node + tree[node];
+    }
+    return node - ways_;
+}
+
+void TreePlruPolicy::reset() {
+    std::fill(bits_.begin(), bits_.end(), 0);
+}
+
+// ============================== RRIP (SRRIP / BRRIP / DRRIP) ==============================
+
+RripPolicy::RripPolicy(std::size_t numSets, std::size_t ways, Mode mode)
+    : ReplacementPolicy(numSets, ways), mode_(mode), rrpv_(numSets * ways, kMaxRrpv) {
+    // Set dueling: 1 of every `leaderPeriod_` sets is an SRRIP leader and 1 a BRRIP
+    // leader (32 sets apart, as in the original paper). Needs at least 4 sets.
+    if (mode_ == Mode::Dynamic && numSets >= 4) {
+        leaderPeriod_ = std::min<std::size_t>(32, numSets / 2);
+    }
+}
+
+RripPolicy::SetRole RripPolicy::roleOf(std::size_t set) const {
+    if (leaderPeriod_ == 0) {
+        return SetRole::StaticLeader;  // too few sets: behave like SRRIP
+    }
+    const std::size_t r = set % leaderPeriod_;
+    if (r == 0) {
+        return SetRole::StaticLeader;
+    }
+    if (r == 1) {
+        return SetRole::BimodalLeader;
+    }
+    return SetRole::Follower;
+}
+
+bool RripPolicy::useBimodal(std::size_t set) const {
+    switch (mode_) {
+        case Mode::Static:
+            return false;
+        case Mode::Bimodal:
+            return true;
+        case Mode::Dynamic:
+            switch (roleOf(set)) {
+                case SetRole::StaticLeader:
+                    return false;
+                case SetRole::BimodalLeader:
+                    return true;
+                case SetRole::Follower:
+                    return followersUseBimodal();
+            }
+    }
+    return false;
+}
+
+void RripPolicy::onHit(std::size_t set, std::size_t way) {
+    rrpv_[set * ways_ + way] = 0;  // re-used: expect it again very soon
+}
+
+void RripPolicy::onFill(std::size_t set, std::size_t way) {
+    // A fill means a miss happened in this set: leader sets vote with PSEL.
+    if (mode_ == Mode::Dynamic && leaderPeriod_ != 0) {
+        const SetRole role = roleOf(set);
+        if (role == SetRole::StaticLeader && psel_ < kPselMax) {
+            ++psel_;  // SRRIP missed: lean towards BRRIP
+        } else if (role == SetRole::BimodalLeader && psel_ > 0) {
+            --psel_;  // BRRIP missed: lean towards SRRIP
+        }
+    }
+
+    std::uint8_t insert = kMaxRrpv - 1;  // SRRIP: "long" re-reference interval
+    if (useBimodal(set)) {
+        insert = (bimodalCounter_ == 0) ? kMaxRrpv - 1 : kMaxRrpv;  // mostly "distant"
+        bimodalCounter_ = (bimodalCounter_ + 1) % kBimodalPeriod;
+    }
+    rrpv_[set * ways_ + way] = insert;
+}
+
+std::size_t RripPolicy::chooseVictim(std::size_t set) {
+    std::uint8_t* r = &rrpv_[set * ways_];
+    for (;;) {
+        for (std::size_t way = 0; way < ways_; ++way) {
+            if (r[way] == kMaxRrpv) {
+                return way;
+            }
+        }
+        for (std::size_t way = 0; way < ways_; ++way) {
+            ++r[way];  // nobody is "distant" yet: age everyone and look again
+        }
+    }
+}
+
+void RripPolicy::reset() {
+    std::fill(rrpv_.begin(), rrpv_.end(), kMaxRrpv);
+    bimodalCounter_ = 0;
+    psel_ = kPselMid;
+}
+
+std::string RripPolicy::name() const {
+    switch (mode_) {
+        case Mode::Static:
+            return "srrip";
+        case Mode::Bimodal:
+            return "brrip";
+        case Mode::Dynamic:
+            return "drrip";
+    }
+    return "rrip";
+}
+
+std::size_t RripPolicy::globalBits() const {
+    switch (mode_) {
+        case Mode::Static:
+            return 0;
+        case Mode::Bimodal:
+            return 5;       // counter 0..31 for the 1-in-32 choice
+        case Mode::Dynamic:
+            return 5 + 10;  // bimodal counter + 10-bit PSEL
+    }
+    return 0;
+}
+
+// ============================== Belady OPT ==============================
+
+OptimalPolicy::OptimalPolicy(std::size_t numSets, std::size_t ways,
+                             const std::vector<std::uint64_t>& blockSequence)
+    : ReplacementPolicy(numSets, ways), sequence_(blockSequence),
+      nextUse_(blockSequence.size(), kNever), lineNext_(numSets * ways, kNever) {
+    // Walk backwards: for each access remember where the same block appears next.
+    std::unordered_map<std::uint64_t, std::uint64_t> seenAt;
+    for (std::size_t i = sequence_.size(); i-- > 0;) {
+        const auto it = seenAt.find(sequence_[i]);
+        nextUse_[i] = (it == seenAt.end()) ? kNever : it->second;
+        seenAt[sequence_[i]] = i;
+    }
+}
+
+void OptimalPolicy::onAccess(const AccessInfo& info) {
+    if (info.seq >= sequence_.size() || sequence_[info.seq] != info.blockAddr) {
+        throw std::logic_error("OPT: the cache sees a different access stream than it was given");
+    }
+    current_ = nextUse_[info.seq];
+}
+
+void OptimalPolicy::onHit(std::size_t set, std::size_t way) {
+    lineNext_[set * ways_ + way] = current_;
+}
+
+void OptimalPolicy::onFill(std::size_t set, std::size_t way) {
+    lineNext_[set * ways_ + way] = current_;
+}
+
+std::size_t OptimalPolicy::chooseVictim(std::size_t set) {
+    const std::size_t start = set * ways_;
+    std::size_t furthest = 0;
+    for (std::size_t way = 1; way < ways_; ++way) {
+        if (lineNext_[start + way] > lineNext_[start + furthest]) {
+            furthest = way;
+        }
+    }
+    return furthest;
+}
+
+void OptimalPolicy::reset() {
+    std::fill(lineNext_.begin(), lineNext_.end(), kNever);
+    current_ = kNever;
+}
+
+// ============================== Factory ==============================
+
+const std::vector<std::string>& policyNames() {
+    static const std::vector<std::string> names = {"lru",   "fifo",  "random", "plru",
+                                                   "srrip", "brrip", "drrip"};
+    return names;
+}
+
+std::unique_ptr<ReplacementPolicy> makePolicy(const std::string& name, std::size_t numSets,
+                                              std::size_t ways) {
+    if (name == "lru") return std::make_unique<LruPolicy>(numSets, ways);
+    if (name == "fifo") return std::make_unique<FifoPolicy>(numSets, ways);
+    if (name == "random") return std::make_unique<RandomPolicy>(numSets, ways);
+    if (name == "plru") return std::make_unique<TreePlruPolicy>(numSets, ways);
+    if (name == "srrip") return std::make_unique<RripPolicy>(numSets, ways, RripPolicy::Mode::Static);
+    if (name == "brrip") return std::make_unique<RripPolicy>(numSets, ways, RripPolicy::Mode::Bimodal);
+    if (name == "drrip") return std::make_unique<RripPolicy>(numSets, ways, RripPolicy::Mode::Dynamic);
+    if (name == "opt") {
+        throw std::invalid_argument("opt needs the future access sequence: use OptimalPolicy directly");
+    }
+    throw std::invalid_argument("unknown replacement policy: " + name);
+}
