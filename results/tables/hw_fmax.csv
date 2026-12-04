@@ -1,0 +1,7 @@
+design,fmax_mhz
+lru,81.28
+plru,106.45
+srrip,79.45
+brrip,73.04
+shadow3_same_cycle,15.61
+shadow3_pipelined,40.65

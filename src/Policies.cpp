@@ -1,6 +1,7 @@
 #include "Policies.h"
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -323,9 +324,8 @@ std::vector<std::string> splitPlus(const std::string& s) {
 
 DuelingPolicy::DuelingPolicy(std::size_t numSets, std::size_t ways,
                              const std::vector<std::string>& candidates)
-    : ReplacementPolicy(numSets, ways) {
-    cands_ = makeCandidates(candidates, numSets, ways);
-    misses_.assign(cands_.size(), 0);
+    : ReplacementPolicy(numSets, ways), cands_(makeCandidates(candidates, numSets, ways)),
+      sel_(cands_.size()) {
     if (cands_.size() > 1 && numSets >= cands_.size() + 1) {
         period_ = std::min<std::size_t>(32, numSets);
     }
@@ -351,31 +351,20 @@ void DuelingPolicy::onFill(std::size_t set, std::size_t way) {
     const std::size_t leader = leaderOf(set);
     if (leader < cands_.size()) {
         // A miss in a leader set: candidate `leader` did badly here.
-        if (++misses_[leader] >= kCounterMax) {
-            for (unsigned& m : misses_) m /= 2;  // forget the past exponentially
-        }
-        std::size_t best = selected_;
-        for (std::size_t i = 0; i < cands_.size(); ++i) {
-            if (misses_[i] < misses_[best]) best = i;  // strict: ties keep the current choice
-        }
-        if (best != selected_) {
-            selected_ = best;
-            ++switches_;
-        }
+        sel_.miss(leader);
+        sel_.update();
     }
     for (auto& c : cands_) c->onFill(set, way);
 }
 
 std::size_t DuelingPolicy::chooseVictim(std::size_t set) {
     const std::size_t leader = leaderOf(set);
-    return cands_[leader < cands_.size() ? leader : selected_]->chooseVictim(set);
+    return cands_[leader < cands_.size() ? leader : sel_.selected()]->chooseVictim(set);
 }
 
 void DuelingPolicy::reset() {
     for (auto& c : cands_) c->reset();
-    std::fill(misses_.begin(), misses_.end(), 0);
-    selected_ = 0;
-    switches_ = 0;
+    sel_.reset();
 }
 
 std::string DuelingPolicy::name() const {
@@ -402,20 +391,31 @@ std::size_t DuelingPolicy::globalBits() const {
 
 
 ShadowSelectorPolicy::ShadowSelectorPolicy(std::size_t numSets, std::size_t ways,
-                                           const std::vector<std::string>& candidates)
-    : ReplacementPolicy(numSets, ways), cands_(makeCandidates(candidates, numSets, ways)) {
+                                           const std::vector<std::string>& candidates,
+                                           std::size_t samples, unsigned partialTagBits,
+                                           bool delayedChoice)
+    : ReplacementPolicy(numSets, ways), cands_(makeCandidates(candidates, numSets, ways)),
+      sel_(cands_.size()), samples_(samples), partialTagBits_(partialTagBits), delayed_(delayedChoice) {
+    if (samples_ == 0 || partialTagBits_ > 32) {
+        throw std::invalid_argument("shadow: samples must be > 0 and tag bits <= 32");
+    }
     setBits_ = static_cast<unsigned>(bitsFor(numSets));
-    sampleEvery_ = std::max<std::size_t>(1, numSets / kSamples);
+    sampleEvery_ = std::max<std::size_t>(1, numSets / samples_);
     numSampled_ = numSets / sampleEvery_;
     for (const std::string& c : candidates) {
         shadows_.push_back(Shadow{makePolicy(c, numSampled_, ways),
                                   std::vector<std::uint64_t>(numSampled_ * ways, 0),
                                   std::vector<std::uint8_t>(numSampled_ * ways, 0)});
     }
-    misses_.assign(cands_.size(), 0);
 }
 
 void ShadowSelectorPolicy::onAccess(const AccessInfo& info) {
+    victimChoice_ = sel_.selected();  // the registered choice (used when delayed_)
+    if (delayed_) {
+        sel_.update();                   // new choice from the registered counters
+        sel_.missMask(pendingMisses_);   // then learn the previous access's misses
+        pendingMisses_ = 0;
+    }
     for (auto& c : cands_) c->onAccess(info);
 
     const std::size_t set = static_cast<std::size_t>(info.blockAddr & (numSets_ - 1));
@@ -423,7 +423,7 @@ void ShadowSelectorPolicy::onAccess(const AccessInfo& info) {
         return;
     }
     const std::size_t s = set / sampleEvery_;
-    const std::uint64_t tag = info.blockAddr >> setBits_;
+    const std::uint64_t tag = shadowTag(info.blockAddr);
     for (std::size_t i = 0; i < shadows_.size(); ++i) {
         Shadow& sh = shadows_[i];
         std::uint64_t* tags = &sh.tags[s * ways_];
@@ -436,9 +436,7 @@ void ShadowSelectorPolicy::onAccess(const AccessInfo& info) {
             sh.policy->onHit(s, way);
             continue;
         }
-        if (++misses_[i] >= kCounterMax) {
-            for (unsigned& m : misses_) m /= 2;
-        }
+        if (delayed_) pendingMisses_ |= 1u << i; else sel_.miss(i);
         for (std::size_t w = 0; w < ways_ && way == ways_; ++w) {
             if (!valid[w]) way = w;
         }
@@ -447,14 +445,22 @@ void ShadowSelectorPolicy::onAccess(const AccessInfo& info) {
         valid[way] = 1;
         sh.policy->onFill(s, way);
     }
-    std::size_t best = selected_;
-    for (std::size_t i = 0; i < misses_.size(); ++i) {
-        if (misses_[i] < misses_[best]) best = i;
+    if (!delayed_) sel_.update();
+}
+
+// Full tag, or an M-bit XOR fold of it (cheap hash, as in many hardware samplers).
+std::uint64_t ShadowSelectorPolicy::shadowTag(std::uint64_t blockAddr) const {
+    std::uint64_t tag = blockAddr >> setBits_;
+    if (partialTagBits_ == 0) {
+        return tag;
     }
-    if (best != selected_) {
-        selected_ = best;
-        ++switches_;
+    const std::uint64_t mask = (std::uint64_t{1} << partialTagBits_) - 1;
+    std::uint64_t h = 0;
+    while (tag != 0) {
+        h ^= tag & mask;
+        tag >>= partialTagBits_;
     }
+    return h;
 }
 
 void ShadowSelectorPolicy::onHit(std::size_t set, std::size_t way) {
@@ -466,7 +472,7 @@ void ShadowSelectorPolicy::onFill(std::size_t set, std::size_t way) {
 }
 
 std::size_t ShadowSelectorPolicy::chooseVictim(std::size_t set) {
-    return cands_[selected_]->chooseVictim(set);
+    return cands_[delayed_ ? victimChoice_ : sel_.selected()]->chooseVictim(set);
 }
 
 void ShadowSelectorPolicy::reset() {
@@ -476,15 +482,20 @@ void ShadowSelectorPolicy::reset() {
         std::fill(sh.tags.begin(), sh.tags.end(), 0);
         std::fill(sh.valid.begin(), sh.valid.end(), 0);
     }
-    std::fill(misses_.begin(), misses_.end(), 0);
-    selected_ = 0;
-    switches_ = 0;
+    sel_.reset();
+    victimChoice_ = 0;
+    pendingMisses_ = 0;
 }
 
 std::string ShadowSelectorPolicy::name() const {
     std::string n = "shadow:";
     for (std::size_t i = 0; i < cands_.size(); ++i) {
         n += (i ? "+" : "") + cands_[i]->name();
+    }
+    if (samples_ != kDefaultSamples || partialTagBits_ != 0 || delayed_) {
+        n += "@s" + std::to_string(samples_);
+        if (partialTagBits_ != 0) n += "t" + std::to_string(partialTagBits_);
+        if (delayed_) n += "d";
     }
     return n;
 }
@@ -499,7 +510,7 @@ std::size_t ShadowSelectorPolicy::globalBits() const {
     if (cands_.size() < 2) {
         return cands_[0]->globalBits();
     }
-    const std::size_t tagBits = 32 - 6 - setBits_;  // 32-bit address, 64-byte lines
+    const std::size_t tagBits = partialTagBits_ != 0 ? partialTagBits_ : 32 - 6 - setBits_;
     std::size_t bits = 10 * cands_.size() + bitsFor(cands_.size());
     for (std::size_t i = 0; i < cands_.size(); ++i) {
         bits += cands_[i]->globalBits();
@@ -529,7 +540,32 @@ std::unique_ptr<ReplacementPolicy> makePolicy(const std::string& name, std::size
         return std::make_unique<DuelingPolicy>(numSets, ways, splitPlus(name.substr(5)));
     }
     if (name.rfind("shadow:", 0) == 0) {
-        return std::make_unique<ShadowSelectorPolicy>(numSets, ways, splitPlus(name.substr(7)));
+        std::string body = name.substr(7);
+        std::size_t samples = ShadowSelectorPolicy::kDefaultSamples;
+        unsigned tagBits = 0;
+        bool delayed = false;
+        const std::size_t at = body.find('@');
+        if (at != std::string::npos) {
+            const std::string opt = body.substr(at + 1);  // "s8t8", "s8", "t8"
+            body.erase(at);
+            std::size_t i = 0;
+            while (i < opt.size()) {
+                const char key = opt[i++];
+                if (key == 'd') {
+                    delayed = true;
+                    continue;
+                }
+                std::size_t j = i;
+                while (j < opt.size() && std::isdigit(static_cast<unsigned char>(opt[j]))) ++j;
+                if (j == i || (key != 's' && key != 't')) {
+                    throw std::invalid_argument("bad shadow options: " + opt);
+                }
+                const unsigned long v = std::stoul(opt.substr(i, j - i));
+                if (key == 's') samples = v; else tagBits = static_cast<unsigned>(v);
+                i = j;
+            }
+        }
+        return std::make_unique<ShadowSelectorPolicy>(numSets, ways, splitPlus(body), samples, tagBits, delayed);
     }
     if (name == "opt") {
         throw std::invalid_argument("opt needs the future access sequence: use OptimalPolicy directly");

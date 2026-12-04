@@ -6,6 +6,7 @@
 
 #include <zlib.h>
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -519,6 +520,32 @@ void testShadowSelector() {
     checkEqual(p->globalBits(), 2 * 10 + 1 + 16 + (16 * 8 * 21 + 16 * 24) + (16 * 8 * 21 + 16), "shadow cost");
 }
 
+void testShadowVariants() {
+    const CacheConfig cfg{64 * 1024, 64, 8};  // 128 sets
+    const auto a = randomTrace(17, 40000, 512 * 1024);
+    checkEqual(simulate(cfg, "shadow:lru+brrip@s16", a).misses, simulate(cfg, "shadow:lru+brrip", a).misses,
+               "shadow @s16 == default");
+    check(makePolicy("shadow:lru+brrip@s16", 128, 8)->name() == "shadow:lru+brrip", "default variant has plain name");
+    check(makePolicy("shadow:lru+brrip@s8t8", 128, 8)->name() == "shadow:lru+brrip@s8t8", "variant name");
+    // cost: 8 samples x 8 ways x (8 tag + 1 valid) per candidate + shadow metadata (8 sets)
+    const auto p = makePolicy("shadow:lru+random@s8t8", 128, 8);
+    checkEqual(p->globalBits(), 2 * 10 + 1 + 16 + (8 * 8 * 9 + 8 * 24) + (8 * 8 * 9 + 16), "variant cost");
+    // a 32-bit partial tag of a < 32-bit tag is the tag itself: same result as full tags
+    checkEqual(simulate(cfg, "shadow:lru+random@s16t32", a).misses, simulate(cfg, "shadow:lru+random", a).misses,
+               "32-bit partial tags == full tags here");
+    check(makePolicy("shadow:lru+brrip@s8t8d", 128, 8)->name() == "shadow:lru+brrip@s8t8d", "delayed variant name");
+    const SimResult now = simulate(cfg, "shadow:lru+random+brrip@s8t8", a);
+    const SimResult late = simulate(cfg, "shadow:lru+random+brrip@s8t8d", a);
+    const double diff = std::abs(static_cast<double>(late.misses) - static_cast<double>(now.misses)) / now.misses;
+    check(diff < 0.01, "delayed choice changes misses by < 1 % on a random trace");
+    try {
+        makePolicy("shadow:lru+brrip@x3", 128, 8);
+        check(false, "bad shadow option throws");
+    } catch (const std::invalid_argument&) {
+        check(true, "bad shadow option throws");
+    }
+}
+
 // ---------------- Trace tests ----------------
 
 std::string writeTempTrace(const std::string& text) {
@@ -621,6 +648,7 @@ int main() {
     testDuelLearnsBrripOnThrash();
     testDuelCostAndName();
     testShadowSelector();
+    testShadowVariants();
     testBitsPerSet();
     testFactoryAndConfig();
 
