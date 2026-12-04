@@ -25,6 +25,20 @@ struct SimResult {
     }
 };
 
+// Hits and misses inside one window (phase) of the access stream.
+struct WindowStats {
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+};
+
+// Like simulate(), but also splits the stream into windows of `windowSize` line
+// accesses and records hits/misses per window. The cache is NOT reset between
+// windows: each window sees the state left by the previous one, as in a real run.
+// The last window may be shorter.
+SimResult simulateWindows(const CacheConfig& cfg, const std::string& policy,
+                          const std::vector<std::uint64_t>& lineAddrs, std::size_t windowSize,
+                          std::vector<WindowStats>& windows);
+
 // Runs one single-level cache over a sequence of line addresses (see lineAddresses()).
 // `policy` is any name from policyNames() or "opt" (Belady). cfg.policy is ignored.
 SimResult simulate(const CacheConfig& cfg, const std::string& policy,

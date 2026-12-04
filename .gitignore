@@ -2,3 +2,7 @@ build/
 build-*/
 .cache/
 *.trace
+workloads/build/
+workloads/.embench-iot/
+traces/
+*.trace.gz

@@ -8,6 +8,14 @@
 
 SimResult simulate(const CacheConfig& cfg, const std::string& policy,
                    const std::vector<std::uint64_t>& lineAddrs) {
+    std::vector<WindowStats> unused;
+    return simulateWindows(cfg, policy, lineAddrs, 0, unused);
+}
+
+SimResult simulateWindows(const CacheConfig& cfg, const std::string& policy,
+                          const std::vector<std::uint64_t>& lineAddrs, std::size_t windowSize,
+                          std::vector<WindowStats>& windows) {
+    windows.clear();
     if (!cfg.isValid()) {
         throw std::invalid_argument("Invalid cache configuration");
     }
@@ -26,8 +34,14 @@ SimResult simulate(const CacheConfig& cfg, const std::string& policy,
     }
 
     Cache cache(cfg, std::move(p));
-    for (std::uint64_t a : lineAddrs) {
-        cache.access(a);
+    for (std::size_t i = 0; i < lineAddrs.size(); ++i) {
+        const bool hit = cache.access(lineAddrs[i]);
+        if (windowSize != 0) {
+            if (i % windowSize == 0) {
+                windows.emplace_back();
+            }
+            (hit ? windows.back().hits : windows.back().misses) += 1;
+        }
     }
 
     SimResult r;

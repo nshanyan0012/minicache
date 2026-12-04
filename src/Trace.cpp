@@ -1,7 +1,8 @@
 #include "Trace.h"
 
+#include <zlib.h>
+
 #include <cctype>
-#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -41,19 +42,54 @@ void skipSpaces(const std::string& s, std::size_t& pos) {
     }
 }
 
+// Reads text lines from a plain or gzip-compressed file (zlib handles both).
+class LineReader {
+public:
+    explicit LineReader(const std::string& path) : file_(gzopen(path.c_str(), "rb")) {
+        if (file_ == nullptr) {
+            throw std::runtime_error("cannot open trace file: " + path);
+        }
+        gzbuffer(file_, 1 << 20);
+    }
+    ~LineReader() { gzclose(file_); }
+    LineReader(const LineReader&) = delete;
+    LineReader& operator=(const LineReader&) = delete;
+
+    bool next(std::string& line) {
+        line.clear();
+        char buf[512];
+        while (gzgets(file_, buf, sizeof buf) != nullptr) {
+            line += buf;
+            if (!line.empty() && line.back() == '\n') {
+                line.pop_back();
+                return true;
+            }
+        }
+        int err = 0;
+        gzerror(file_, &err);
+        if (err != Z_OK && err != Z_STREAM_END) {
+            throw std::runtime_error("error while reading compressed trace");
+        }
+        return !line.empty();  // last line without a newline
+    }
+
+private:
+    gzFile file_;
+};
+
 }  // namespace
 
 Trace loadTrace(const std::string& path, bool includeInstructions) {
-    std::ifstream in(path);
-    if (!in) {
-        throw std::runtime_error("cannot open trace file: " + path);
-    }
+    LineReader in(path);
 
     Trace trace;
     std::string line;
     std::size_t lineNo = 0;
 
-    while (std::getline(in, line)) {
+    while (in.next(line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();  // Windows line endings
+        }
         ++lineNo;
         std::size_t pos = 0;
         skipSpaces(line, pos);
