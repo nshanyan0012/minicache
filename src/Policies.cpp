@@ -288,6 +288,226 @@ void OptimalPolicy::reset() {
     current_ = kNever;
 }
 
+// ============================== Dueling ==============================
+
+namespace {
+
+std::vector<std::unique_ptr<ReplacementPolicy>> makeCandidates(const std::vector<std::string>& names,
+                                                               std::size_t numSets, std::size_t ways) {
+    if (names.empty()) {
+        throw std::invalid_argument("selector needs at least one candidate policy");
+    }
+    std::vector<std::unique_ptr<ReplacementPolicy>> out;
+    for (const std::string& c : names) {
+        if (c.find(':') != std::string::npos || c == "opt") {
+            throw std::invalid_argument("selector candidates must be base policies, got " + c);
+        }
+        out.push_back(makePolicy(c, numSets, ways));
+    }
+    return out;
+}
+
+std::vector<std::string> splitPlus(const std::string& s) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start <= s.size()) {
+        const std::size_t plus = s.find('+', start);
+        const std::size_t end = plus == std::string::npos ? s.size() : plus;
+        parts.push_back(s.substr(start, end - start));
+        start = end + 1;
+    }
+    return parts;
+}
+
+}  // namespace
+
+DuelingPolicy::DuelingPolicy(std::size_t numSets, std::size_t ways,
+                             const std::vector<std::string>& candidates)
+    : ReplacementPolicy(numSets, ways) {
+    cands_ = makeCandidates(candidates, numSets, ways);
+    misses_.assign(cands_.size(), 0);
+    if (cands_.size() > 1 && numSets >= cands_.size() + 1) {
+        period_ = std::min<std::size_t>(32, numSets);
+    }
+}
+
+std::size_t DuelingPolicy::leaderOf(std::size_t set) const {
+    if (period_ == 0) {
+        return cands_.size();
+    }
+    const std::size_t r = set % period_;
+    return r < cands_.size() ? r : cands_.size();
+}
+
+void DuelingPolicy::onAccess(const AccessInfo& info) {
+    for (auto& c : cands_) c->onAccess(info);
+}
+
+void DuelingPolicy::onHit(std::size_t set, std::size_t way) {
+    for (auto& c : cands_) c->onHit(set, way);
+}
+
+void DuelingPolicy::onFill(std::size_t set, std::size_t way) {
+    const std::size_t leader = leaderOf(set);
+    if (leader < cands_.size()) {
+        // A miss in a leader set: candidate `leader` did badly here.
+        if (++misses_[leader] >= kCounterMax) {
+            for (unsigned& m : misses_) m /= 2;  // forget the past exponentially
+        }
+        std::size_t best = selected_;
+        for (std::size_t i = 0; i < cands_.size(); ++i) {
+            if (misses_[i] < misses_[best]) best = i;  // strict: ties keep the current choice
+        }
+        if (best != selected_) {
+            selected_ = best;
+            ++switches_;
+        }
+    }
+    for (auto& c : cands_) c->onFill(set, way);
+}
+
+std::size_t DuelingPolicy::chooseVictim(std::size_t set) {
+    const std::size_t leader = leaderOf(set);
+    return cands_[leader < cands_.size() ? leader : selected_]->chooseVictim(set);
+}
+
+void DuelingPolicy::reset() {
+    for (auto& c : cands_) c->reset();
+    std::fill(misses_.begin(), misses_.end(), 0);
+    selected_ = 0;
+    switches_ = 0;
+}
+
+std::string DuelingPolicy::name() const {
+    std::string n = "duel:";
+    for (std::size_t i = 0; i < cands_.size(); ++i) {
+        n += (i ? "+" : "") + cands_[i]->name();
+    }
+    return n;
+}
+
+std::size_t DuelingPolicy::bitsPerSet() const {
+    std::size_t bits = 0;
+    for (const auto& c : cands_) bits += c->bitsPerSet();
+    return bits;
+}
+
+std::size_t DuelingPolicy::globalBits() const {
+    std::size_t bits = 10 * cands_.size() + bitsFor(cands_.size());  // counters + selection
+    for (const auto& c : cands_) bits += c->globalBits();
+    return bits;
+}
+
+// ============================== Shadow selector ==============================
+
+
+ShadowSelectorPolicy::ShadowSelectorPolicy(std::size_t numSets, std::size_t ways,
+                                           const std::vector<std::string>& candidates)
+    : ReplacementPolicy(numSets, ways), cands_(makeCandidates(candidates, numSets, ways)) {
+    setBits_ = static_cast<unsigned>(bitsFor(numSets));
+    sampleEvery_ = std::max<std::size_t>(1, numSets / kSamples);
+    numSampled_ = numSets / sampleEvery_;
+    for (const std::string& c : candidates) {
+        shadows_.push_back(Shadow{makePolicy(c, numSampled_, ways),
+                                  std::vector<std::uint64_t>(numSampled_ * ways, 0),
+                                  std::vector<std::uint8_t>(numSampled_ * ways, 0)});
+    }
+    misses_.assign(cands_.size(), 0);
+}
+
+void ShadowSelectorPolicy::onAccess(const AccessInfo& info) {
+    for (auto& c : cands_) c->onAccess(info);
+
+    const std::size_t set = static_cast<std::size_t>(info.blockAddr & (numSets_ - 1));
+    if (cands_.size() < 2 || set % sampleEvery_ != 0) {
+        return;
+    }
+    const std::size_t s = set / sampleEvery_;
+    const std::uint64_t tag = info.blockAddr >> setBits_;
+    for (std::size_t i = 0; i < shadows_.size(); ++i) {
+        Shadow& sh = shadows_[i];
+        std::uint64_t* tags = &sh.tags[s * ways_];
+        std::uint8_t* valid = &sh.valid[s * ways_];
+        std::size_t way = ways_;
+        for (std::size_t w = 0; w < ways_; ++w) {
+            if (valid[w] && tags[w] == tag) { way = w; break; }
+        }
+        if (way < ways_) {
+            sh.policy->onHit(s, way);
+            continue;
+        }
+        if (++misses_[i] >= kCounterMax) {
+            for (unsigned& m : misses_) m /= 2;
+        }
+        for (std::size_t w = 0; w < ways_ && way == ways_; ++w) {
+            if (!valid[w]) way = w;
+        }
+        if (way == ways_) way = sh.policy->chooseVictim(s);
+        tags[way] = tag;
+        valid[way] = 1;
+        sh.policy->onFill(s, way);
+    }
+    std::size_t best = selected_;
+    for (std::size_t i = 0; i < misses_.size(); ++i) {
+        if (misses_[i] < misses_[best]) best = i;
+    }
+    if (best != selected_) {
+        selected_ = best;
+        ++switches_;
+    }
+}
+
+void ShadowSelectorPolicy::onHit(std::size_t set, std::size_t way) {
+    for (auto& c : cands_) c->onHit(set, way);
+}
+
+void ShadowSelectorPolicy::onFill(std::size_t set, std::size_t way) {
+    for (auto& c : cands_) c->onFill(set, way);
+}
+
+std::size_t ShadowSelectorPolicy::chooseVictim(std::size_t set) {
+    return cands_[selected_]->chooseVictim(set);
+}
+
+void ShadowSelectorPolicy::reset() {
+    for (auto& c : cands_) c->reset();
+    for (Shadow& sh : shadows_) {
+        sh.policy->reset();
+        std::fill(sh.tags.begin(), sh.tags.end(), 0);
+        std::fill(sh.valid.begin(), sh.valid.end(), 0);
+    }
+    std::fill(misses_.begin(), misses_.end(), 0);
+    selected_ = 0;
+    switches_ = 0;
+}
+
+std::string ShadowSelectorPolicy::name() const {
+    std::string n = "shadow:";
+    for (std::size_t i = 0; i < cands_.size(); ++i) {
+        n += (i ? "+" : "") + cands_[i]->name();
+    }
+    return n;
+}
+
+std::size_t ShadowSelectorPolicy::bitsPerSet() const {
+    std::size_t bits = 0;
+    for (const auto& c : cands_) bits += c->bitsPerSet();
+    return bits;
+}
+
+std::size_t ShadowSelectorPolicy::globalBits() const {
+    if (cands_.size() < 2) {
+        return cands_[0]->globalBits();
+    }
+    const std::size_t tagBits = 32 - 6 - setBits_;  // 32-bit address, 64-byte lines
+    std::size_t bits = 10 * cands_.size() + bitsFor(cands_.size());
+    for (std::size_t i = 0; i < cands_.size(); ++i) {
+        bits += cands_[i]->globalBits();
+        bits += numSampled_ * ways_ * (tagBits + 1) + shadows_[i].policy->totalBits();
+    }
+    return bits;
+}
+
 // ============================== Factory ==============================
 
 const std::vector<std::string>& policyNames() {
@@ -305,6 +525,12 @@ std::unique_ptr<ReplacementPolicy> makePolicy(const std::string& name, std::size
     if (name == "srrip") return std::make_unique<RripPolicy>(numSets, ways, RripPolicy::Mode::Static);
     if (name == "brrip") return std::make_unique<RripPolicy>(numSets, ways, RripPolicy::Mode::Bimodal);
     if (name == "drrip") return std::make_unique<RripPolicy>(numSets, ways, RripPolicy::Mode::Dynamic);
+    if (name.rfind("duel:", 0) == 0) {
+        return std::make_unique<DuelingPolicy>(numSets, ways, splitPlus(name.substr(5)));
+    }
+    if (name.rfind("shadow:", 0) == 0) {
+        return std::make_unique<ShadowSelectorPolicy>(numSets, ways, splitPlus(name.substr(7)));
+    }
     if (name == "opt") {
         throw std::invalid_argument("opt needs the future access sequence: use OptimalPolicy directly");
     }
